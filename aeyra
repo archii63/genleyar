@@ -1,0 +1,349 @@
+Veyra/
+├── veyra.py
+├── endpoints.json
+├── requirements.txt
+└── README.md
+
+
+========================
+veyra.py
+========================
+
+#!/usr/bin/env python3
+
+"""
+Veyra
+Lightweight concurrent API health monitor.
+
+Features:
+- Concurrent endpoint checks
+- Configurable timeout
+- Retry support
+- Response latency measurement
+- HTTP status validation
+- JSON reporting
+- Clean CLI output
+"""
+
+import argparse
+import json
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+
+@dataclass
+class HealthResult:
+    name: str
+    url: str
+    status: str
+    http_code: int | None
+    latency_ms: float | None
+    attempts: int
+    checked_at: str
+    error: str | None = None
+
+
+def check_endpoint(
+    endpoint: dict[str, Any],
+    timeout: float,
+    retries: int,
+) -> HealthResult:
+
+    name = endpoint["name"]
+    url = endpoint["url"]
+
+    started = time.perf_counter()
+    attempts = 0
+    last_error = None
+
+    while attempts <= retries:
+        attempts += 1
+
+        try:
+            request = Request(
+                url,
+                headers={
+                    "User-Agent": "Veyra/1.0",
+                    "Accept": "application/json",
+                },
+                method="GET",
+            )
+
+            with urlopen(request, timeout=timeout) as response:
+                latency = (time.perf_counter() - started) * 1000
+                status_code = response.status
+
+                if 200 <= status_code < 400:
+                    return HealthResult(
+                        name=name,
+                        url=url,
+                        status="UP",
+                        http_code=status_code,
+                        latency_ms=round(latency, 2),
+                        attempts=attempts,
+                        checked_at=datetime.now(
+                            timezone.utc
+                        ).isoformat(),
+                    )
+
+                last_error = f"Unexpected HTTP status: {status_code}"
+
+        except HTTPError as exc:
+            last_error = f"HTTP {exc.code}: {exc.reason}"
+
+        except URLError as exc:
+            last_error = f"Network error: {exc.reason}"
+
+        except TimeoutError:
+            last_error = "Request timed out"
+
+        except Exception as exc:
+            last_error = str(exc)
+
+    latency = (time.perf_counter() - started) * 1000
+
+    return HealthResult(
+        name=name,
+        url=url,
+        status="DOWN",
+        http_code=None,
+        latency_ms=round(latency, 2),
+        attempts=attempts,
+        checked_at=datetime.now(
+            timezone.utc
+        ).isoformat(),
+        error=last_error,
+    )
+
+
+def load_endpoints(path: str) -> list[dict[str, Any]]:
+    with open(path, "r", encoding="utf-8") as file:
+        data = json.load(file)
+
+    if not isinstance(data, list):
+        raise ValueError("Endpoint configuration must be a JSON array.")
+
+    for endpoint in data:
+        if "name" not in endpoint or "url" not in endpoint:
+            raise ValueError(
+                "Every endpoint must contain 'name' and 'url'."
+            )
+
+    return data
+
+
+def print_results(results: list[HealthResult]) -> None:
+    print("\nVeyra API Health Report")
+    print("=" * 72)
+
+    for result in results:
+        latency = (
+            f"{result.latency_ms:.2f} ms"
+            if result.latency_ms is not None
+            else "-"
+        )
+
+        code = (
+            str(result.http_code)
+            if result.http_code is not None
+            else "-"
+        )
+
+        print(
+            f"{result.name:<20}"
+            f"{result.status:<8}"
+            f"HTTP {code:<5}"
+            f"{latency:<14}"
+            f"Attempts: {result.attempts}"
+        )
+
+        if result.error:
+            print(f"  Error: {result.error}")
+
+    healthy = sum(
+        1 for result in results if result.status == "UP"
+    )
+
+    print("=" * 72)
+    print(f"Healthy: {healthy}/{len(results)}")
+
+
+def save_report(
+    results: list[HealthResult],
+    output: str,
+) -> None:
+
+    payload = {
+        "generated_at": datetime.now(
+            timezone.utc
+        ).isoformat(),
+        "summary": {
+            "total": len(results),
+            "healthy": sum(
+                1 for r in results if r.status == "UP"
+            ),
+            "unhealthy": sum(
+                1 for r in results if r.status == "DOWN"
+            ),
+        },
+        "services": [asdict(result) for result in results],
+    }
+
+    with open(output, "w", encoding="utf-8") as file:
+        json.dump(payload, file, indent=2)
+
+    print(f"\nJSON report saved to: {output}")
+
+
+def main() -> int:
+
+    parser = argparse.ArgumentParser(
+        description="Veyra - Lightweight API health monitor"
+    )
+
+    parser.add_argument(
+        "-c",
+        "--config",
+        default="endpoints.json",
+        help="Path to endpoint configuration",
+    )
+
+    parser.add_argument(
+        "-t",
+        "--timeout",
+        type=float,
+        default=5.0,
+        help="Request timeout in seconds",
+    )
+
+    parser.add_argument(
+        "-r",
+        "--retries",
+        type=int,
+        default=2,
+        help="Number of retries after a failed request",
+    )
+
+    parser.add_argument(
+        "-w",
+        "--workers",
+        type=int,
+        default=8,
+        help="Maximum concurrent requests",
+    )
+
+    parser.add_argument(
+        "-o",
+        "--output",
+        default="veyra-report.json",
+        help="Output JSON report path",
+    )
+
+    args = parser.parse_args()
+
+    try:
+        endpoints = load_endpoints(args.config)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 1
+
+    results: list[HealthResult] = []
+
+    with ThreadPoolExecutor(
+        max_workers=args.workers
+    ) as executor:
+
+        futures = {
+            executor.submit(
+                check_endpoint,
+                endpoint,
+                args.timeout,
+                args.retries,
+            ): endpoint
+            for endpoint in endpoints
+        }
+
+        for future in as_completed(futures):
+            results.append(future.result())
+
+    results.sort(key=lambda item: item.name.lower())
+
+    print_results(results)
+    save_report(results, args.output)
+
+    return 0 if all(
+        result.status == "UP"
+        for result in results
+    ) else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+========================
+endpoints.json
+========================
+
+[
+  {
+    "name": "GitHub API",
+    "url": "https://api.github.com"
+  },
+  {
+    "name": "Python",
+    "url": "https://www.python.org"
+  },
+  {
+    "name": "Google",
+    "url": "https://www.google.com"
+  }
+]
+
+
+========================
+requirements.txt
+========================
+
+# Veyra uses Python standard library only.
+# No external dependencies required.
+
+
+========================
+README.md
+========================
+
+# Veyra
+
+Veyra is a lightweight API health monitoring utility built with
+Python's standard library.
+
+It checks multiple endpoints concurrently and provides:
+
+- HTTP availability checks
+- Response latency measurement
+- Automatic retries
+- HTTP status validation
+- Concurrent execution
+- JSON reporting
+- CI/CD-friendly exit codes
+
+## Requirements
+
+- Python 3.10+
+
+No external packages are required.
+
+## Installation
+
+Clone the repository:
+
+```bash
+git clone https://github.com/yourusername/veyra.git
+cd veyra
